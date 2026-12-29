@@ -30,6 +30,8 @@ namespace Csdr {
             virtual void reload() = 0;
             virtual void restart() = 0;
             virtual void setArgs(const std::vector<std::string>& args) = 0;
+            // stop the child process and its reader thread, and reap the child
+            virtual void terminate() = 0;
     };
 
     template<typename T, typename U>
@@ -43,6 +45,7 @@ namespace Csdr {
             void reload() override;
             void restart() override;
             void setArgs(const std::vector<std::string>& args) override;
+            void terminate() override;
         private:
             void startChild();
             void stopChild();
