@@ -112,6 +112,10 @@ void ExecModule<T, U>::startChild() {
             }
             this->writePipe = writePipes[1];
 
+            // a fresh child starts a fresh byte stream: never carry stale alignment over
+            this->readOffset = 0;
+            this->writeOffset = 0;
+
             if (this->writer != nullptr) {
                 if (readThread != nullptr) {
                     throw std::runtime_error("ExecModule reader thread  is already running");
@@ -125,18 +129,30 @@ void ExecModule<T, U>::startChild() {
 
 template <typename T, typename U>
 void ExecModule<T, U>::stopChild() {
-    std::lock_guard<std::mutex> lock(this->childMutex);
     run = false;
-    if (child_pid != 0) {
-        kill(child_pid, SIGTERM);
-        if (flushSize > 0) {
-            fcntl(this->writePipe, F_SETFL, fcntl(this->writePipe, F_GETFL) & ~O_NONBLOCK);
-            T toflush[flushSize] = {0};
-            write(this->writePipe, &toflush, sizeof(T) * flushSize);
-        }
-        // this probably has no effect
-        closePipes();
 
+    {
+        std::lock_guard<std::mutex> lock(this->childMutex);
+        if (child_pid != 0) {
+            kill(child_pid, SIGTERM);
+            if (flushSize > 0 && this->writePipe != -1) {
+                fcntl(this->writePipe, F_SETFL, fcntl(this->writePipe, F_GETFL) & ~O_NONBLOCK);
+                T toflush[flushSize] = {0};
+                write(this->writePipe, &toflush, sizeof(T) * flushSize);
+            }
+        }
+    }
+
+    // Join the reader thread BEFORE closing pipes / reaping the child:
+    // the thread may need childMutex to clean up, so we must not hold it here.
+    if (readThread != nullptr) {
+        readThread->join();
+        delete readThread;
+        readThread = nullptr;
+    }
+
+    std::lock_guard<std::mutex> lock(this->childMutex);
+    if (child_pid != 0) {
         pid_t rc = 0, r = 0;
 
         // 50 retries with a 100ms delay ~= 5 second timeout
@@ -158,58 +174,133 @@ void ExecModule<T, U>::stopChild() {
             kill(child_pid, SIGKILL);
             r = waitpid(child_pid, &rc, 0);
         }
-        if (rc != 0) {
+        if (rc != 0 && !(WIFSIGNALED(rc) && WTERMSIG(rc) == SIGTERM)) {
             std::cerr << "ExecModule: child exited with rc = " << rc << "\n";
         }
         child_pid = 0;
     }
-    if (readThread != nullptr) {
-        readThread->join();
-        delete readThread;
-        readThread = nullptr;
-    }
+    closePipes();
+    readOffset = 0;
+    writeOffset = 0;
+}
+
+template <typename T, typename U>
+void ExecModule<T, U>::terminate() {
+    stopChild();
 }
 
 template <typename T, typename U>
 void ExecModule<T, U>::readLoop() {
     size_t available;
     ssize_t read_bytes;
+    bool eof = false;
 
     while (run) {
+        int fd = this->readPipe;
+        if (fd == -1) break;
+
         pollfd pfd {
-            .fd = this->readPipe,
+            .fd = fd,
             .events = POLLIN
         };
-        int rc = poll(&pfd, 1, 10000);
+        int rc = poll(&pfd, 1, 500);
         if (rc == -1) {
+            if (errno == EINTR) continue;
             std::cerr << "ExecModule: poll() failed: " << strerror(errno) << "\n";
-            return;
+            break;
+        }
+        if (rc == 0) {
+            // timeout; loop around to re-check the run flag
+            continue;
+        }
+        if (pfd.revents & POLLNVAL) {
+            break;
         }
         if (pfd.revents & POLLERR) {
             std::cerr << "ExecModule: read pipe indicates error. Stopping readLoop\n";
             break;
         }
-        if (run && pfd.revents & POLLIN) {
+        if (pfd.revents & POLLIN) {
             std::lock_guard<std::mutex> lock(this->processMutex);
+            if (!run) break;
+            if (this->writer == nullptr) continue;
+
             available = this->writer->writeable();
             if (available == 0) {
-                std::cerr << "ExecModule: writer cannot accept data. Stopping readLoop";
+                std::cerr << "ExecModule: writer cannot accept data. Stopping readLoop\n";
                 run = false;
+                break;
+            }
+            available = std::min(available, (size_t) 1024) * sizeof(U) - readOffset;
+            errno = 0;
+            read_bytes = read(fd, ((char*) this->writer->getWritePointer()) + readOffset, available);
+            if (read_bytes > 0) {
+                this->writer->advance((readOffset + read_bytes) / sizeof(U));
+                readOffset = (readOffset + read_bytes) % sizeof(U);
+            } else if (read_bytes == 0) {
+                // EOF: child closed its stdout. Stop instead of spinning on eof.
+                run = false;
+                eof = true;
+                break;
             } else {
-                available = std::min(available, (size_t) 1024) * sizeof(U) - readOffset;
-                read_bytes = read(this->readPipe, ((char*) this->writer->getWritePointer()) + readOffset, available);
-                if (read_bytes <= 0) {
-                    if (errno != EAGAIN) {
-                        run = false;
-                    }
-                } else {
-                    this->writer->advance((readOffset + read_bytes) / sizeof(U));
-                    readOffset = (readOffset + read_bytes) % sizeof(U);
+                if (errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR) {
+                    run = false;
+                    break;
                 }
+            }
+        } else if (pfd.revents & POLLHUP) {
+            // child closed its stdout: exit reader loop
+            eof = true;
+            break;
+        }
+    }
+
+    // clean up pipes; reap the child if it exited (avoid zombies / fd leaks)
+    {
+        std::lock_guard<std::mutex> lock(this->childMutex);
+        if (this->readPipe != -1) {
+            close(this->readPipe);
+            this->readPipe = -1;
+        }
+        if (this->writePipe != -1) {
+            close(this->writePipe);
+            this->writePipe = -1;
+        }
+    }
+    if (eof) {
+        // stdout is closed; give the child a moment to finish exiting, then reap it.
+        // done in short slices with the lock released in between so stopChild() is not blocked.
+        for (int i = 0; i < 200; i++) {
+            bool done = false;
+            {
+                std::lock_guard<std::mutex> lock(this->childMutex);
+                if (this->child_pid == 0) {
+                    done = true;
+                } else {
+                    int status = 0;
+                    pid_t r = waitpid(this->child_pid, &status, WNOHANG);
+                    if (r == this->child_pid) {
+                        this->child_pid = 0;
+                        done = true;
+                    } else if (r != 0) {
+                        done = true;
+                    }
+                }
+            }
+            if (done) break;
+            struct timespec delay = {0, 10000000}; // 10ms
+            nanosleep(&delay, nullptr);
+        }
+    } else {
+        std::lock_guard<std::mutex> lock(this->childMutex);
+        if (this->child_pid != 0) {
+            int status = 0;
+            pid_t r = waitpid(this->child_pid, &status, WNOHANG);
+            if (r == this->child_pid) {
+                this->child_pid = 0;
             }
         }
     }
-    closePipes();
 }
 
 template <typename T, typename U>
@@ -244,6 +335,8 @@ bool ExecModule<T, U>::canProcess() {
 template <typename T, typename U>
 void ExecModule<T, U>::process() {
     std::lock_guard<std::mutex> lock(this->processMutex);
+
+    if (this->writePipe == -1) return;
 
     size_t available = this->reader->available();
     if (available == 0) return;
